@@ -93,6 +93,13 @@ export class SchemaMetaRegistry {
   _extensionCache = new Map<string, WeakMap<InteropZodType, InteropZodType>>();
 
   /**
+   * Cache for channel instances by field schema.
+   * Prevents "Channel already exists with different type" errors.
+   * @internal
+   */
+  _channelCache = new WeakMap<InteropZodType, BaseChannel>();
+
+  /**
    * Retrieves the metadata associated with a given schema.
    * @template TValue The value type of the schema.
    * @template TUpdate The update type of the schema (defaults to TValue).
@@ -157,14 +164,23 @@ export class SchemaMetaRegistry {
     const channels = {} as Record<string, BaseChannel>;
     const shape = getInteropZodObjectShape(schema);
     for (const [key, channelSchema] of Object.entries(shape)) {
+      // Check cache first to reuse existing channel instances
+      if (this._channelCache.has(channelSchema)) {
+        channels[key] = this._channelCache.get(channelSchema)!;
+        continue;
+      }
       const meta = this.get(channelSchema);
+      let channel: BaseChannel;
       if (meta?.reducer) {
-        channels[key] = new BinaryOperatorAggregate<
+        channel = new BinaryOperatorAggregate<
           InferInteropZodOutput<typeof channelSchema>
         >(meta.reducer.fn, meta.default);
       } else {
-        channels[key] = new LastValue(meta?.default);
+        channel = new LastValue(meta?.default);
       }
+      // Cache the channel instance for future lookups
+      this._channelCache.set(channelSchema, channel);
+      channels[key] = channel;
     }
     return channels as InteropZodToStateDefinition<T>;
   }
@@ -228,6 +244,15 @@ export class SchemaMetaRegistry {
         let outputSchema = effects.withReducerSchema
           ? meta?.reducer?.schema ?? schema
           : schema;
+
+        // Preserve the original schema's default value when using reducer schema
+        if (effects.withReducerSchema && meta?.reducer?.schema && schema !== outputSchema) {
+          const originalDefault = getInteropZodDefaultGetter(schema);
+          if (originalDefault != null && !getInteropZodDefaultGetter(outputSchema)) {
+            outputSchema = outputSchema.default(originalDefault()) as typeof outputSchema;
+          }
+        }
+
         if (
           effects.withJsonSchemaExtrasAsDescription &&
           meta?.jsonSchemaExtra
